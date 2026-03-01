@@ -1,3 +1,17 @@
+"""
+FastAPI application for the NL-to-SQL service.
+
+Exposes two endpoints:
+  GET  /health      — liveness check
+  POST /api/query   — accepts a natural language question, generates SQL via
+                      Claude, executes it against PostgreSQL, and returns the
+                      results alongside an auto-detected (or user-specified)
+                      visualisation type.
+
+SQL errors are returned as HTTP 200 with a populated ``error`` field so the
+frontend can display them gracefully without treating them as network failures.
+"""
+
 import os
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -21,6 +35,7 @@ _conn = None
 
 
 def get_conn():
+    """Return the module-level psycopg2 connection, creating or reopening it if needed."""
     global _conn
     if _conn is None or _conn.closed:
         _conn = psycopg2.connect(os.environ["DATABASE_URL"])
@@ -30,6 +45,7 @@ def get_conn():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """Open the DB connection on startup and close it cleanly on shutdown."""
     get_conn()  # open on startup
     yield
     if _conn and not _conn.closed:
@@ -78,6 +94,17 @@ def detect_viz_type(
     rows: list[list],
     viz_preference: Optional[str],
 ) -> str:
+    """Determine the best visualisation type for a query result.
+
+    If the user supplied an explicit preference (other than "auto") it is
+    returned unchanged.  Otherwise the shape of the data drives the choice:
+
+    - Non-2-column results → "table"
+    - 2 columns where col[1] is <80 % numeric → "table"
+    - col[0] name contains a date/time keyword → "line"
+    - ≤6 rows → "pie"
+    - otherwise → "bar"
+    """
     if viz_preference and viz_preference != "auto":
         return viz_preference
 
@@ -104,11 +131,24 @@ def detect_viz_type(
 # ---------------------------------------------------------------------------
 @app.get("/health")
 def health():
+    """Liveness check — returns ``{"status": "ok"}`` when the server is up."""
     return {"status": "ok"}
 
 
 @app.post("/api/query", response_model=QueryResponse)
 def query(req: QueryRequest):
+    """Translate a natural language question into SQL, execute it, and return results.
+
+    Steps:
+      1. Fetch the current DB schema (cached for 60 s).
+      2. Ask Claude to generate a SELECT query from the question + schema.
+      3. Reject unsupported queries signalled by the ``UNSUPPORTED_QUERY`` sentinel.
+      4. Execute the SQL against PostgreSQL (30 s timeout).
+      5. Auto-detect (or honour) the requested visualisation type.
+
+    All errors are surfaced as HTTP 200 with a non-null ``error`` field so the
+    frontend can display them without treating them as network failures.
+    """
     conn = get_conn()
 
     # 1. Get schema

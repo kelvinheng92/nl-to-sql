@@ -10,3 +10,6 @@ frontend/dist/
 
 # Claude local config
 .claude/
+
+# env
+.venv
